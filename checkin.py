@@ -30,6 +30,7 @@
   RANDOM_DELAY    --loop 触发后随机延迟秒数上限, 错峰避免 429 (默认 1800=30分钟)
   RETRY_TIMES     遇 429/5xx/网络异常的额外重试次数 (默认 3)
   RETRY_DELAY     重试基础间隔秒数, 按次线性递增 (默认 60)
+  HUMANIZE        1=签到前预热页面接口+随机停顿, 降低机器特征(默认开); 0=关闭
   PUSHPLUS_TOKEN  PushPlus 微信推送 token (可选)
   PUSHPLUS_TOPIC  PushPlus 群组编码 (可选)
   NOTIFY_ON       推送时机 all/fail/success (默认 all)
@@ -71,6 +72,8 @@ RETRY_DELAY = _int_env("RETRY_DELAY", 60)     # 重试基础间隔(秒), 按次�
 # --loop 定时触发后, 随机延迟 0~此值(秒)再签到, 错峰避免 429; 默认 30 分钟
 RANDOM_DELAY = _int_env("RANDOM_DELAY", 1800)
 _RETRY_CODES = (429, 500, 502, 503, 504)
+# 拟人化: 签到前先像真人一样"打开页面"(预热接口)并随机停顿, 降低机器特征; 设 0 关闭
+HUMANIZE = os.environ.get("HUMANIZE", "1") != "0"
 
 UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114 Mobile Safari/537.36"
 
@@ -141,6 +144,7 @@ def _get(path, token):
         "Referer": "https://cdn.huazhu.com/hzapp-signinfe/",
         "Origin": "https://cdn.huazhu.com",
         "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
     })
     last = None
     for attempt in range(RETRY_TIMES + 1):
@@ -168,21 +172,47 @@ def _get(path, token):
         raise last
 
 
+def _warmup(token):
+    """模拟真人打开签到页: 依次拉取页面本就会加载的接口(忽略结果), 降低"直打签到"的机器特征。"""
+    if not HUMANIZE:
+        return
+    for p in ("/game/sign_header", "/task/api/getTaskBanner", "/game/game/info"):
+        try:
+            _get(p, token)
+            time.sleep(random.uniform(0.4, 1.3))  # 接口之间的自然间隔
+        except Exception as e:
+            dbg("warmup", p, repr(e))
+
+
 def sign_one(token, idx):
     """对单个 token 签到; 返回 (ok, 摘要文本, 续发token或None)。"""
     tag = "账号%d" % idx
     try:
+        # 1) 先像真人一样"打开页面", 再停顿片刻(阅读), 最后点签到
+        _warmup(token)
+        if HUMANIZE:
+            time.sleep(random.uniform(2.0, 6.0))
         st, body, fresh = _get("/game/sign_in?date=%d" % int(time.time()), token)
         d = json.loads(body)
         code = d.get("code")
         msg = d.get("message", "")
-        dbg(tag, "sign_in code=", code, "msg=", msg)
+        content = d.get("content") if isinstance(d.get("content"), dict) else {}
+        risk = content.get("riskResult") if isinstance(content, dict) else None
+        dbg(tag, "sign_in code=", code, "msg=", msg, "risk=", risk)
         if code == 200:
-            log("[OK] %s 签到成功。%s" % (tag, _status(token)))
-            return True, "%s 签到成功。%s" % (tag, _status(token)), fresh
+            info = _status(token)
+            log("[OK] %s 签到成功。%s" % (tag, info))
+            return True, "%s 签到成功。%s" % (tag, info), fresh
         if code == 5004:
-            log("[OK] %s 今日已签到。%s" % (tag, _status(token)))
-            return True, "%s 今日已签到。%s" % (tag, _status(token)), fresh
+            info = _status(token)
+            log("[OK] %s 今日已签到。%s" % (tag, info))
+            return True, "%s 今日已签到。%s" % (tag, info), fresh
+        # 风控: code 9000 或返回 riskResult(需人机/极验验证)
+        if code == 9000 or risk:
+            rc = (risk or {}).get("resultCode"); reason = (risk or {}).get("reasonCode")
+            log("[RISK] %s 触发风控: code=%s %s / %s" % (tag, code, rc, reason))
+            return False, ("%s ⚠️触发风控需人机验证(%s/%s): %s\n建议停用脚本, 用手机 App 手动签到养号, 待风控解除后再启用。"
+                           % (tag, rc, reason, msg)), fresh
         # 其它: 常见为 token 失效
         log("[FAIL] %s 签到失败: code=%s %s" % (tag, code, msg))
         return False, "%s 签到失败(code=%s): %s" % (tag, code, msg or "可能 token 已过期, 请更新 HZ_TOKEN"), fresh
