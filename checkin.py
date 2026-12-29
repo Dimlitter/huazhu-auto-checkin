@@ -207,12 +207,15 @@ def sign_one(token, idx):
             info = _status(token)
             log("[OK] %s 今日已签到。%s" % (tag, info))
             return True, "%s 今日已签到。%s" % (tag, info), fresh
-        # 风控: code 9000 或返回 riskResult(需人机/极验验证)
-        if code == 9000 or risk:
+        # 风控: 实测两种返回 — 9000=风险用户需极验二次校验; 9002=账号存在风险暂时无法参与活动。
+        # 以"消息含风险/风控"为主判据 + 已知 code 兜底, 避免新 code 掉进"token过期"误判。
+        if risk or code in (9000, 9002) or "风险" in msg or "风控" in msg:
             rc = (risk or {}).get("resultCode"); reason = (risk or {}).get("reasonCode")
-            log("[RISK] %s 触发风控: code=%s %s / %s" % (tag, code, rc, reason))
-            return False, ("%s ⚠️触发风控需人机验证(%s/%s): %s\n建议停用脚本, 用手机 App 手动签到养号, 待风控解除后再启用。"
-                           % (tag, rc, reason, msg)), fresh
+            extra = (" [%s/%s]" % (rc, reason)) if risk else ""
+            log("[RISK] %s 触发风控: code=%s%s %s" % (tag, code, extra, msg))
+            return False, ("%s ⚠️触发风控, 账号被限制参与活动%s: %s\n"
+                           "token 未过期无需更换; 建议停用脚本, 改用手机 App 手动签到养号, 待风控解除后再启用。"
+                           % (tag, extra, msg)), fresh
         # 其它: 常见为 token 失效
         log("[FAIL] %s 签到失败: code=%s %s" % (tag, code, msg))
         return False, "%s 签到失败(code=%s): %s" % (tag, code, msg or "可能 token 已过期, 请更新 HZ_TOKEN"), fresh
